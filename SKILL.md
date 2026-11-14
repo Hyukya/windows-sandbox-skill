@@ -75,7 +75,7 @@ $SBX run -sandboxPath 'C:\Users\WDAGUtilityAccount\Desktop\proj\app.exe'  # a fi
 | Goal | First choice | Fallback |
 |---|---|---|
 | Install / configure / file work | `exec` (captures stdout, stderr, exitCode) | `job_start` (long-running work) |
-| Click a button or menu | `ui_invoke -title <window> -name <name>` | find coordinates with `screenshot`, then `click -x -y` |
+| Click a button or menu | `ui_invoke -title <window> -name <name>` | find coordinates with `screenshot`, then `click -x -y` (see "When a click has no effect") |
 | Fill an input field | `ui_set_value` | `click` → `keys ctrl+a` → `type` |
 | Shortcuts | `keys -keys "ctrl+shift+esc"` | `key_down`/`key_up` |
 | Launch a GUI app | `launch -path ... -waitWindow`, then `wait_window` | `exec -command "Start-Process ..."` |
@@ -109,6 +109,32 @@ $SBX ps -name 'set*' ; $SBX kill -name setup
 ```
 
 The full list of actions and parameters is in `references/actions.md`. Read it when using an action for the first time or when unsure about a parameter.
+
+## When a click has no effect
+
+Input can be refused or **silently dropped** inside the guest. Do not write your own SendInput / `PostMessage` / `BM_CLICK` scripts through `exec`: the skill already has each of those paths, picks between them, and reports which one worked.
+
+| Cause | What happens | Covered by |
+|---|---|---|
+| Target window is more elevated than the agent (UIPI: after `uac -mode prompt/desktop/allow` the agent runs at **medium**, an elevated installer at **high**) | SendInput is dropped without an error; `PostMessage` and UIA get access denied | `click`/`type`/`keys` route through the SYSTEM helper automatically (`method`/`via: secure`); `host_click` |
+| `BlockInput`, a clipped cursor, apps that ignore injected input (anti-bot, some games, kiosk shells) | SendInput "succeeds" but nothing happens | `click -verify`, `-method message` / `uia`, `host_click` |
+| A modal dialog disables the window, or the control is disabled | The click is swallowed | `hit_test` says so; answer the dialog first |
+| UAC / lock / Ctrl+Alt+Del screen | Agent input never reaches the secure desktop | `secure-*` (see below) |
+
+`click` (and `drag`/`scroll`) take `-method auto|input|secure|uia|message`. `auto` (default) tries SendInput first, then the SYSTEM helper, then UI Automation on the element at the point, then window messages (`BM_CLICK` for buttons, else `WM_*BUTTON*` posted straight to the window, no cursor needed), skipping the ones that cannot work (a UIPI-blocked target goes to the helper first). A step that fails moves on to the next one; the result shows `method` and `attempts`.
+
+A dropped click usually looks like a success, so escalate like this:
+
+```bash
+$SBX hit_test -x 640 -y 400        # what is there: window/class/process, integrity vs agent, enabled, UIA element, hints
+$SBX click -x 640 -y 400 -verify   # compare the target window's pixels before/after; if nothing changed, try the next method
+$SBX click -x 640 -y 400 -method message   # or -method uia / -method secure, to force one path
+$SBX host_click -x 640 -y 400      # from the HOST: device input through the sandbox window (no agent needed)
+```
+
+- `-verify` treats "no visible change in the target window" as failure. Use it only when the click must change something on screen (pressing a button, opening a menu), never for clicks that may legitimately change nothing: it would go on to click again with the next method.
+- `host_click` posts mouse messages to the sandbox client's input window on the host. The guest receives them as real device input, so they get past UIPI, BlockInput and apps that reject injected input, and they work with no agent. The host cursor and focus are left alone. `-method input` uses the real host mouse instead, with the sandbox window brought to the front (cursor and focus are restored afterwards); use it only when `post` has no effect. `host_drag`/`host_move` exist too; wheel scrolling cannot go through the host (use `scroll -method message`). The sandbox window must not be minimized (`-restore`).
+- `type`/`keys` go to the foreground window, so when that window is more elevated than the agent they are routed through the SYSTEM helper automatically (`via: secure`); `-direct` turns that off.
 
 ## Secure desktop: UAC, lock screen, Ctrl+Alt+Del
 
@@ -150,6 +176,7 @@ Ctrl+Alt+Del works the same way: `$SBX secure-sas` opens the security-options sc
 ## Limitations to know
 
 - **No Store apps.** Inside the sandbox, Store apps such as Notepad, Calculator, Paint and Terminal exit right after launch. Use built-in apps such as Edge, cmd, PowerShell, Explorer and Registry Editor, or software you install yourself.
+- After `uac -mode prompt|desktop|allow` the agent runs at medium integrity, so Windows drops its own input to elevated windows (UIPI). Mouse and keyboard actions detect this and go through the SYSTEM helper instead; if the helper is not running, use `host_click`.
 - The agent runs on the `Default` desktop, so by itself it cannot reach the UAC prompt, the lock screen or the Ctrl+Alt+Del screen. The SYSTEM secure-desktop helper handles those — see "Secure desktop" above. With the default `EnableLUA=0` the agent is already elevated and ordinary installs show no UAC prompt at all.
 - Some apps, such as WinForms apps, expose UIA ControlType as `Pane` and leave AutomationId empty. If `-type`/`-id` finds nothing, search by `-name` alone, and check the real structure with `ui_tree` first.
 - `exec` is processed sequentially. Other requests wait while it runs, so run anything that takes more than a few minutes with `job_start` and observe the screen in the meantime.

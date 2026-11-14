@@ -20,6 +20,9 @@
 | `update-agent` | | 把 `scripts/agent/*` 复制到桥接文件夹并重启代理 |
 | `run` | `-path 主机文件\|文件夹\|URL` 或 `-sandboxPath`、`-args`、`-wait`、`-timeout 600`、`-silent`(msi)、`-withFolder`、`-entry`(zip/iso 内的文件)、`-dst 沙盒文件夹(桌面)`、`-as 类型`、`-waitWindow`、`-screenshot`、`-settle 3`、`-noStart`、`-bootTimeout 240` + `start` 选项 | 必要时启动 → 复制 → 按类型运行。结果: `kind, mode(wait\|launch), sandboxPath, command, exec{exitCode,stdout,stderr}` 或 `launch{pid}`、`extractedTo/mountedAt`、`screenshot`、`boot`。类型表见 SKILL.md |
 | `host_screenshot` | `-area display\|window`（display = 仅客户机屏幕）、`-method auto\|print\|screen`、`-x -y -width -height`（裁剪，沙盒坐标）、`-scale 1.0`、`-name`（`.jpg` 则为 JPEG）、`-dst 主机路径`、`-restore`、`-activate`、`-settle 2.5`（恢复后先显示旧画面，需等待） | **从主机**截取沙盒窗口。无需代理，因此在客户机禁止截屏、代理卡死、启动中也能用（UAC/锁屏请用 `secure-shot`）。`print`（PrintWindow）在窗口被遮挡时也可用；`screen` 复制主机屏幕，窗口须在最前。`auto` = print，图像为空时改用 screen。窗口最小化时须加 `-restore`，否则失败。结果：`hostPath, method, area, blank, region, scale, window, hostRect, warnings`（display 的坐标换算与 `screenshot` 相同）。安全桌面期间以及主机桌面未显示时（锁定/最小化的远程桌面）返回黑屏（`blank: true`） |
+| `host_click` | `-x* -y*`(沙盒坐标)、`-button`、`-double`、`-count`、`-method post\|input`、`-restore` | **从主机**点击。`post`(默认)向沙盒客户端的 RDP 输入窗口发送鼠标消息,来宾将其作为设备输入接收:可绕过 UIPI、BlockInput 和忽略注入输入的应用,不需要代理,不动主机光标和焦点。`input` 把沙盒窗口切到前台后使用真实的主机鼠标,随后恢复光标和原来的活动窗口。窗口不能处于最小化状态(`-restore`)。结果无法确认,请用截图检查 |
+| `host_drag` | `-x1* -y1* -x2* -y2*`、`-button`、`-steps 20`、`-duration 300` | 从主机拖动(post) |
+| `host_move` | `-x* -y*` | 从主机移动来宾光标(post) |
 | `push` | `-src 主机路径 -dst 沙盒路径` | 把文件/文件夹复制到沙盒 |
 | `pull` | `-src 沙盒路径 -dst 主机路径` | 把文件/文件夹复制到主机 |
 | `call` | `call <action> -paramsJson ...` | 调用任意代理操作 |
@@ -56,15 +59,16 @@
 | `screenshot` | `name`、`scale 1.0`、`x y width height`（区域）或 `title/hwnd/process`（窗口）、`cursor true`、名称以 `.jpg` 结尾则保存为 JPEG、`-cross`（主机端） | `file, hostPath, region, scale, cursor`。区域内有窗口用 `SetWindowDisplayAffinity` 阻止截图时（图像中为黑色或缺失），返回 `blockedWindows[{hwnd,title,process,pid,affinity,rect}]` 和 `warning`。加 `-cross` 会附上主机截图 `hostScreenshot`（失败时为 `hostScreenshotError`）；沙盒窗口最小化时再加 `-restore`。不使用 display affinity 的保护（如 DRM 视频）无法检测 |
 | `cursor` | | `x, y` |
 | `move` | `x* y*`、`steps`、`duration ms` | steps>1 时平滑移动 |
-| `click` | `x y`（省略则为当前位置）、`button left\|right\|middle\|x1\|x2`、`double`、`count`、`modifiers "ctrl+shift"` | |
+| `click` | `x y`（省略则为当前位置）、`button left\|right\|middle\|x1\|x2`、`double`、`count`、`modifiers "ctrl+shift"`、`method auto\|input\|secure\|uia\|message`、`verify` | `method`(成功的方法)、`target`(该点的窗口: `class, process, integrity, uipiBlocked, enabled, root`),走了后备路径时还有 `attempts`。`auto` = SendInput → SYSTEM 助手 → 该点元素的 UIA 模式 → 窗口消息(`BM_CLICK` / `WM_*BUTTON*`),跳过不可行的方法;权限高于代理的目标先走助手。带修饰键时只用 `input`/`message`,非左键单击时不用 `uia`。`verify` 比较目标窗口前后的像素,没有变化就换下一种方法 |
 | `mouse_down` / `mouse_up` | `x y`、`button` | 手动拖动 / 长按 |
-| `drag` | `x1* y1* x2* y2*`、`button`、`steps 20`、`duration 300` | |
-| `scroll` | `x y`、`clicks -3`（负数 = 向下/向左）、`horizontal` | |
+| `drag` | `x1* y1* x2* y2*`、`button`、`steps 20`、`duration 300`、`method auto\|input\|message`、`verify` | `message` 把按下/移动/松开直接发给起点处的窗口 |
+| `scroll` | `x y`、`clicks -3`（负数 = 向下/向左）、`horizontal`、`method auto\|input\|message`、`verify` | `message` 向该点的窗口发送 `WM_MOUSEWHEEL` |
+| `hit_test` | `x y`(省略时为光标位置) | 在该点点击会命中什么: `target{hwnd,class,text,enabled,root,process,integrity,agentIntegrity,uipiBlocked,foreground}`、`input{cursor,cursorClipped,clipRect,inputDesktop,secureHelper}`、`uia` 元素、`uiaActionable`、`hints`。点击无效时运行 |
 
 ### 键盘
 | 操作 | 参数 | 说明 |
 |---|---|---|
-| `type` | `text`*、`delay ms 0` | 通过 KEYEVENTF_UNICODE 直接输入 — 中文/韩文/表情符号均可，与输入法状态无关。`\n`=Enter，`\t`=Tab |
+| `type` | `text`*、`delay ms 0` | 通过 KEYEVENTF_UNICODE 直接输入 — 中文/韩文/表情符号均可，与输入法状态无关。`\n`=Enter，`\t`=Tab。前台窗口权限高于代理时经 SYSTEM 助手输入(`-direct` 关闭,`keys` 同理) |
 | `keys` | `keys`*、`repeat 1`、`delay 50` | `"ctrl+shift+esc"` 为同时按下，空格分隔为依次按下：`"ctrl+a ctrl+c tab enter"` |
 | `key_down` / `key_up` | `keys`* | 按住 / 松开（例如按住 shift 再点击） |
 

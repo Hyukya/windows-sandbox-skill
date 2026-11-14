@@ -16,7 +16,7 @@ host: sbx.ps1 ──JSON──▶ %USERPROFILE%\WinSandboxBridge ═(mapped fold
 | 运行主机文件 | `run` — 将主机上的文件/文件夹/URL 放入并按类型运行(exe、msi、ps1、bat/cmd、js、reg、zip、iso、文件夹、URL),沙盒未运行时先启动 |
 | 命令 | `exec`（PowerShell/cmd，含 stdout、stderr、退出码、超时），`job_start` / `job_status` / `job_stop`，`launch`，`ps`，`kill` |
 | 屏幕 | `screenshot`（全屏/区域/窗口，缩放，光标标记），`screen`，`cursor`，`host_screenshot`（从主机截取沙盒窗口，用于客户机内截屏被阻止时） |
-| 鼠标 | `move` `click`（左键/右键/中键/双击/组合键） `drag` `scroll` `mouse_down` `mouse_up` |
+| 鼠标 | `move` `click`（左键/右键/中键/双击/组合键） `drag` `scroll` `mouse_down` `mouse_up`；输入被阻止时的后备路径（SYSTEM 助手、UI Automation、窗口消息、`-verify`）、`hit_test`、`host_click` / `host_drag`（从主机发送的输入） |
 | 键盘 | `type`（直接输入 Unicode，中文、韩文、表情符号均可），`keys`（`ctrl+shift+esc`、按键序列），`key_down` `key_up` |
 | 窗口 | `windows` `foreground` `window`（focus/minimize/maximize/restore/close/move） `wait_window` |
 | UI 自动化 | `ui_tree` `ui_find` `ui_invoke` `ui_set_value` |

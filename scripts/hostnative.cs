@@ -49,6 +49,96 @@ public static class SbxHost
         return painter != IntPtr.Zero ? painter : input;
     }
 
+    // ---------------- host-side input into the guest ----------------
+    // The sandbox client is an RDP client: mouse messages that reach its "Input Capture Window"
+    // (IHWindowClass) are forwarded to the guest as RDP input, which the guest treats like a real
+    // device. That gets through where in-guest SendInput does not (UIPI with no SYSTEM helper,
+    // BlockInput, apps that ignore injected input) and needs no live agent.
+    [DllImport("user32.dll", SetLastError = true)] static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT p);
+    [DllImport("user32.dll")] static extern void mouse_event(uint flags, int dx, int dy, int data, UIntPtr extra);
+
+    public static IntPtr FindInputWindow(IntPtr top)
+    {
+        IntPtr input = IntPtr.Zero;
+        EnumChildWindows(top, (h, l) => { if (input == IntPtr.Zero && ClassOf(h) == "IHWindowClass") input = h; return true; }, IntPtr.Zero);
+        return input;
+    }
+
+    static IntPtr LParam(int x, int y) { return new IntPtr((int)((uint)(ushort)(short)x | ((uint)(ushort)(short)y << 16))); }
+    static void Post(IntPtr h, uint m, uint w, IntPtr l)
+    {
+        if (!PostMessage(h, m, new IntPtr((long)w), l)) throw new Exception("PostMessage(0x" + m.ToString("X") + ") to the sandbox input window failed (Win32 error " + Marshal.GetLastWin32Error() + ")");
+    }
+    // button -> { WM_xBUTTONDOWN, MK_ flag, xbutton }
+    static uint[] Btn(string b)
+    {
+        switch ((b ?? "left").ToLowerInvariant())
+        {
+            case "right": return new uint[] { 0x204, 0x2, 0 };
+            case "middle": return new uint[] { 0x207, 0x10, 0 };
+            case "x1": return new uint[] { 0x20B, 0x20, 1 };
+            case "x2": return new uint[] { 0x20B, 0x40, 2 };
+            default: return new uint[] { 0x201, 0x1, 0 };
+        }
+    }
+
+    // (cx, cy) are client coordinates of the input window. down/up: "click" | "down" | "up" | "move".
+    public static void PostMouse(IntPtr input, int cx, int cy, string button, string what, int count)
+    {
+        uint[] b = Btn(button); uint xw = b[2] << 16; IntPtr lp = LParam(cx, cy);
+        Post(input, 0x200, 0, lp); System.Threading.Thread.Sleep(30);
+        if (what == "move") return;
+        for (int i = 0; i < Math.Max(1, count); i++)
+        {
+            // plain presses: the RDP client builds double-clicks from timing and ignores *BUTTONDBLCLK
+            if (what != "up") { Post(input, b[0], xw | b[1], lp); System.Threading.Thread.Sleep(40); }
+            if (what != "down") { Post(input, b[0] + 1, xw, lp); }
+            if (i < count - 1) System.Threading.Thread.Sleep(60);
+        }
+    }
+
+    public static void PostDrag(IntPtr input, int x1, int y1, int x2, int y2, string button, int steps, int durationMs)
+    {
+        uint[] b = Btn(button); uint xw = b[2] << 16; steps = Math.Max(1, steps);
+        Post(input, 0x200, 0, LParam(x1, y1)); System.Threading.Thread.Sleep(30);
+        Post(input, b[0], xw | b[1], LParam(x1, y1)); System.Threading.Thread.Sleep(60);
+        for (int i = 1; i <= steps; i++)
+        {
+            Post(input, 0x200, b[1], LParam(x1 + (x2 - x1) * i / steps, y1 + (y2 - y1) * i / steps));
+            System.Threading.Thread.Sleep(Math.Max(5, durationMs / steps));
+        }
+        Post(input, b[0] + 1, xw, LParam(x2, y2));
+    }
+
+    // Real host mouse input at host screen (sx, sy) with the sandbox window in front; the user's
+    // cursor is put back afterwards. Last resort: it briefly takes over the host mouse.
+    public static void HostInputClick(int sx, int sy, string button, int count)
+    {
+        uint dn, up, data = 0;
+        switch ((button ?? "left").ToLowerInvariant())
+        {
+            case "right": dn = 0x8; up = 0x10; break;
+            case "middle": dn = 0x20; up = 0x40; break;
+            case "x1": dn = 0x80; up = 0x100; data = 1; break;
+            case "x2": dn = 0x80; up = 0x100; data = 2; break;
+            default: dn = 0x2; up = 0x4; break;
+        }
+        POINT old; GetCursorPos(out old);
+        try
+        {
+            SetCursorPos(sx, sy); System.Threading.Thread.Sleep(60);
+            for (int i = 0; i < Math.Max(1, count); i++)
+            {
+                mouse_event(dn, 0, 0, (int)data, UIntPtr.Zero); System.Threading.Thread.Sleep(40);
+                mouse_event(up, 0, 0, (int)data, UIntPtr.Zero); System.Threading.Thread.Sleep(60);
+            }
+            System.Threading.Thread.Sleep(60);
+        }
+        finally { SetCursorPos(old.X, old.Y); }
+    }
+
     public static void MakeDpiAware()
     {
         try { if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return; } catch { }

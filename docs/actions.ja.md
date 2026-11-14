@@ -20,6 +20,9 @@
 | `update-agent` | | `scripts/agent/*` をブリッジにコピーしてエージェントを再起動 |
 | `run` | `-path ホストのファイル\|フォルダー\|URL` または `-sandboxPath`、`-args`、`-wait`、`-timeout 600`、`-silent`(msi)、`-withFolder`、`-entry`(zip/iso 内のファイル)、`-dst サンドボックスのフォルダー(デスクトップ)`、`-as 種類`、`-waitWindow`、`-screenshot`、`-settle 3`、`-noStart`、`-bootTimeout 240` + `start` のオプション | 必要なら起動 → コピー → 種類に応じて実行。結果: `kind, mode(wait\|launch), sandboxPath, command, exec{exitCode,stdout,stderr}` または `launch{pid}`、`extractedTo/mountedAt`、`screenshot`、`boot`。種類の表は SKILL.md を参照 |
 | `host_screenshot` | `-area display\|window`(display = ゲスト画面のみ)、`-method auto\|print\|screen`、`-x -y -width -height`(切り抜き、サンドボックス座標)、`-scale 1.0`、`-name`(`.jpg` なら JPEG)、`-dst ホストのパス`、`-restore`、`-activate`、`-settle 2.5`(復元直後は古いフレームが残るため待機) | サンドボックスのウィンドウを**ホストから**キャプチャ。エージェント不要なので、ゲストが画面キャプチャを禁止している場合、エージェントが固まった場合、起動中でも動作(UAC/ロック画面は `secure-shot` を使用)。`print`(PrintWindow)はウィンドウが隠れていても可、`screen` はホスト画面のコピーなのでウィンドウが最前面にある必要あり。`auto` = print、空画像なら screen。最小化中は `-restore` がないと失敗。結果: `hostPath, method, area, blank, region, scale, window, hostRect, warnings`(display は `screenshot` と同じ座標変換)。セキュアデスクトップ中、およびホスト画面が表示されていない間(ロック/最小化されたリモートデスクトップ)は黒画面(`blank: true`) |
+| `host_click` | `-x* -y*`(サンドボックス座標)、`-button`、`-double`、`-count`、`-method post\|input`、`-restore` | **ホストから**クリック。`post`(既定)はサンドボックスクライアントの RDP 入力ウィンドウにマウスメッセージを送り、ゲストはそれをデバイス入力として受け取る。UIPI、BlockInput、注入入力を無視するアプリを通過し、エージェント不要で、ホストのカーソルとフォーカスに触れない。`input` はサンドボックスウィンドウを前面に出して実際のホストマウスを使い、カーソルと元のアクティブウィンドウを戻す。ウィンドウが最小化されていないこと(`-restore`)。結果は確認されないのでスクリーンショットで確認 |
+| `host_drag` | `-x1* -y1* -x2* -y2*`、`-button`、`-steps 20`、`-duration 300` | ホストからドラッグ(post) |
+| `host_move` | `-x* -y*` | ホストからゲストのカーソルを移動(post) |
 | `push` | `-src ホストのパス -dst サンドボックスのパス` | ファイル/フォルダーをサンドボックスへコピー |
 | `pull` | `-src サンドボックスのパス -dst ホストのパス` | ファイル/フォルダーをホストへコピー |
 | `call` | `call <action> -paramsJson ...` | 任意のエージェントアクションを呼び出す |
@@ -56,15 +59,16 @@
 | `screenshot` | `name`、`scale 1.0`、`x y width height`(領域)または `title/hwnd/process`(ウィンドウ)、`cursor true`、名前が `.jpg` なら JPEG、`-cross`(ホスト側) | `file, hostPath, region, scale, cursor`。領域内に `SetWindowDisplayAffinity` でキャプチャを拒否するウィンドウがあると(画像では黒または欠落) `blockedWindows[{hwnd,title,process,pid,affinity,rect}]` と `warning`。`-cross` を付けるとホストキャプチャを `hostScreenshot`(失敗時は `hostScreenshotError`)として添付。サンドボックスのウィンドウが最小化されていれば `-restore` を追加。display affinity を使わない保護(DRM 動画など)は検出できない |
 | `cursor` | | `x, y` |
 | `move` | `x* y*`、`steps`、`duration ms` | steps>1 で滑らかに移動 |
-| `click` | `x y`(省略時は現在位置)、`button left\|right\|middle\|x1\|x2`、`double`、`count`、`modifiers "ctrl+shift"` | |
+| `click` | `x y`(省略時は現在位置)、`button left\|right\|middle\|x1\|x2`、`double`、`count`、`modifiers "ctrl+shift"`、`method auto\|input\|secure\|uia\|message`、`verify` | `method`(成功した方法)、`target`(その位置のウィンドウ: `class, process, integrity, uipiBlocked, enabled, root`)、フォールバックした場合は `attempts`。`auto` = SendInput → SYSTEM ヘルパー → その位置の要素の UIA パターン → ウィンドウメッセージ(`BM_CLICK` / `WM_*BUTTON*`)の順で、使えない方法は飛ばす。エージェントより権限の高い対象はヘルパーから。修飾キー付きは `input`/`message` のみ、左シングルクリック以外は `uia` を除外。`verify` は対象ウィンドウのピクセルを前後で比較し、変化がなければ次の方法へ |
 | `mouse_down` / `mouse_up` | `x y`、`button` | 手動ドラッグ / 長押し |
-| `drag` | `x1* y1* x2* y2*`、`button`、`steps 20`、`duration 300` | |
-| `scroll` | `x y`、`clicks -3`(負の値 = 下/左)、`horizontal` | |
+| `drag` | `x1* y1* x2* y2*`、`button`、`steps 20`、`duration 300`、`method auto\|input\|message`、`verify` | `message` は押下/移動/解放を開始位置のウィンドウに直接送る |
+| `scroll` | `x y`、`clicks -3`(負の値 = 下/左)、`horizontal`、`method auto\|input\|message`、`verify` | `message` はその位置のウィンドウに `WM_MOUSEWHEEL` を送る |
+| `hit_test` | `x y`(省略時はカーソル) | その位置をクリックすると何に当たるか: `target{hwnd,class,text,enabled,root,process,integrity,agentIntegrity,uipiBlocked,foreground}`、`input{cursor,cursorClipped,clipRect,inputDesktop,secureHelper}`、`uia` 要素、`uiaActionable`、`hints`。クリックが効かないときに実行 |
 
 ### キーボード
 | アクション | パラメーター | 説明 |
 |---|---|---|
-| `type` | `text`*、`delay ms 0` | KEYEVENTF_UNICODE で直接入力 — 日本語/韓国語/絵文字も可、IME の状態に依存しない。`\n`=Enter、`\t`=Tab |
+| `type` | `text`*、`delay ms 0` | KEYEVENTF_UNICODE で直接入力 — 日本語/韓国語/絵文字も可、IME の状態に依存しない。`\n`=Enter、`\t`=Tab。前面ウィンドウがエージェントより権限が高い場合は SYSTEM ヘルパー経由で入力(`-direct` で無効、`keys` も同様) |
 | `keys` | `keys`*、`repeat 1`、`delay 50` | `"ctrl+shift+esc"` は同時押し、スペース区切りは順次: `"ctrl+a ctrl+c tab enter"` |
 | `key_down` / `key_up` | `keys`* | 押したまま保持 / 解放(例: shift を押したままクリック) |
 

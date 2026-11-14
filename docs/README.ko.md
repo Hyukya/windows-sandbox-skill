@@ -16,7 +16,7 @@ host: sbx.ps1 ──JSON──▶ %USERPROFILE%\WinSandboxBridge ═(mapped fold
 | 호스트 파일 실행 | `run` — 호스트의 파일·폴더·URL을 넣고 형식에 맞게 실행(exe, msi, ps1, bat/cmd, js, reg, zip, iso, 폴더, URL). 샌드박스가 꺼져 있으면 먼저 부팅 |
 | 명령 | `exec`(PowerShell/cmd, stdout·stderr·종료 코드·타임아웃), `job_start` / `job_status` / `job_stop`, `launch`, `ps`, `kill` |
 | 화면 | `screenshot`(전체/영역/창, 축소, 커서 표시), `screen`, `cursor`, `host_screenshot`(호스트에서 샌드박스 창 캡처, 게스트 내부 캡처가 막혔을 때) |
-| 마우스 | `move` `click`(좌/우/중간/더블/수정키) `drag` `scroll` `mouse_down` `mouse_up` |
+| 마우스 | `move` `click`(좌/우/중간/더블/수정키) `drag` `scroll` `mouse_down` `mouse_up`, 입력이 막혔을 때의 대체 경로(SYSTEM 헬퍼, UI Automation, 창 메시지, `-verify`), `hit_test`, `host_click` / `host_drag`(호스트에서 보내는 입력) |
 | 키보드 | `type`(유니코드 직접 입력이라 한글·한자·이모지도 됨), `keys`(`ctrl+shift+esc`, 순차 입력), `key_down` `key_up` |
 | 창 | `windows` `foreground` `window`(focus/minimize/maximize/restore/close/move) `wait_window` |
 | UI Automation | `ui_tree` `ui_find` `ui_invoke` `ui_set_value` |

@@ -410,16 +410,78 @@ function Add-CrossHostShot($shot) {
     return $shot
 }
 
-function Save-HostScreenshot {
-    # Captures the sandbox window from the HOST (no agent needed). Works when the guest blocks screen capture,
-    # the agent is dead/hung, or during boot/logon. -area display|window, -method auto|print|screen,
-    # -restore, -activate, -scale, -name, -dst, -x -y -width -height (crop, sandbox coordinates; display area only)
+# The sandbox client's top-level window on the host (the one that hosts the guest display).
+function Get-SandboxWindow {
     Use-HostNative
     $procIds = @(Get-SandboxProcs | ForEach-Object { $_.Id })
     $wins = @(if ($procIds.Count) { [SbxHost]::WindowsOf([int[]]$procIds) })
     if ($wins.Count -eq 0) { throw 'No Windows Sandbox window found on the host. Is the sandbox running? (sbx.ps1 status)' }
     # prefer the window that hosts a guest display, then the largest
-    $hwnd = $wins | Sort-Object @{ e = { [int]([SbxHost]::FindDisplay($_) -ne [IntPtr]::Zero) } }, @{ e = { $r = [SbxHost]::FrameRect($_); ($r.Right - $r.Left) * ($r.Bottom - $r.Top) } } -Descending | Select-Object -First 1
+    return ($wins | Sort-Object @{ e = { [int]([SbxHost]::FindDisplay($_) -ne [IntPtr]::Zero) } }, @{ e = { $r = [SbxHost]::FrameRect($_); ($r.Right - $r.Left) * ($r.Bottom - $r.Top) } } -Descending | Select-Object -First 1)
+}
+
+# Mouse input sent from the HOST into the sandbox window (host_click / host_drag / host_move).
+# -method post (default): mouse messages to the RDP client's input window, forwarded to the guest as
+#   device input. Does not touch the host cursor or focus and needs no agent. Crosses everything that
+#   blocks in-guest SendInput (UIPI, BlockInput, apps that reject injected input).
+# -method input: real host mouse input with the sandbox window brought to the front; the host cursor
+#   and the previously active window are restored afterwards. Use only if post has no effect.
+function Invoke-HostInput([string]$kind) {
+    $hwnd = Get-SandboxWindow
+    if ([SbxHost]::IsIconic($hwnd)) {
+        if (-not (Get-Param 'restore' $false)) { throw 'The sandbox window is minimized; the guest does not take input then. Pass -restore to restore it (without focusing it).' }
+        [void][SbxHost]::ShowWindow($hwnd, 4); Start-Sleep -Milliseconds 800
+    }
+    $inWnd = [SbxHost]::FindInputWindow($hwnd)
+    if ($inWnd -eq [IntPtr]::Zero) { throw 'The sandbox window has no RDP input window (IHWindowClass); this client version is not supported by host input.' }
+    $ir = New-Object SbxHost+RECT; [void][SbxHost]::GetClientRect($inWnd, [ref]$ir)
+    $iw = $ir.Right; $ih = $ir.Bottom
+    if ($iw -le 0 -or $ih -le 0) { throw 'The sandbox input window has no area.' }
+    $st = Get-Status
+    $gw = $iw; $gh = $ih
+    if ($st -and $st.screen -and [int]$st.screen.width -gt 0) { $gw = [int]$st.screen.width; $gh = [int]$st.screen.height }
+    $toClient = { param($gx, $gy) @([int][Math]::Round($gx * $iw / [double]$gw), [int][Math]::Round($gy * $ih / [double]$gh)) }
+    $method = ([string](Get-Param 'method' 'post')).ToLowerInvariant()
+    if ($method -notin 'post', 'input') { throw "-method must be post or input (got '$method')" }
+    $btn = [string](Get-Param 'button' 'left')
+    $count = [int](Get-Param 'count' 1); if (Get-Param 'double' $false) { $count = 2 }
+    $res = [ordered]@{ method = $method; guestScreen = @{ width = $gw; height = $gh }; inputWindow = @{ width = $iw; height = $ih } }
+    switch ($kind) {
+        'click' {
+            $gx = [int](Get-Param 'x'); $gy = [int](Get-Param 'y')
+            if (-not ($Params.Contains('x') -and $Params.Contains('y'))) { throw 'host_click needs -x and -y (sandbox screen coordinates)' }
+            $c = & $toClient $gx $gy
+            if ($method -eq 'post') { [SbxHost]::PostMouse($inWnd, $c[0], $c[1], $btn, 'click', $count) }
+            else {
+                $prev = [SbxHost]::GetForegroundWindow()
+                $pt = New-Object SbxHost+POINT; $pt.X = $c[0]; $pt.Y = $c[1]; [void][SbxHost]::ClientToScreen($inWnd, [ref]$pt)
+                [SbxHost]::Activate($hwnd); Start-Sleep -Milliseconds 300
+                try { [SbxHost]::HostInputClick($pt.X, $pt.Y, $btn, $count) }
+                finally { if ($prev -ne [IntPtr]::Zero -and $prev -ne $hwnd) { [SbxHost]::Activate($prev) } }
+                $res.hostPoint = @{ x = $pt.X; y = $pt.Y }
+            }
+            $res.x = $gx; $res.y = $gy; $res.button = $btn; $res.count = $count
+        }
+        'move' {
+            if ($method -ne 'post') { throw 'host_move supports -method post only' }
+            $c = & $toClient ([int](Get-Param 'x')) ([int](Get-Param 'y'))
+            [SbxHost]::PostMouse($inWnd, $c[0], $c[1], $btn, 'move', 1); $res.x = [int](Get-Param 'x'); $res.y = [int](Get-Param 'y')
+        }
+        'drag' {
+            if ($method -ne 'post') { throw 'host_drag supports -method post only' }
+            $a = & $toClient ([int](Get-Param 'x1')) ([int](Get-Param 'y1')); $b = & $toClient ([int](Get-Param 'x2')) ([int](Get-Param 'y2'))
+            [SbxHost]::PostDrag($inWnd, $a[0], $a[1], $b[0], $b[1], $btn, [int](Get-Param 'steps' 20), [int](Get-Param 'duration' 300))
+        }
+    }
+    $res.note = 'Sent from the host; the agent cannot confirm it. Take a screenshot (or host_screenshot) to check the effect.'
+    return $res
+}
+
+function Save-HostScreenshot {
+    # Captures the sandbox window from the HOST (no agent needed). Works when the guest blocks screen capture,
+    # the agent is dead/hung, or during boot/logon. -area display|window, -method auto|print|screen,
+    # -restore, -activate, -scale, -name, -dst, -x -y -width -height (crop, sandbox coordinates; display area only)
+    $hwnd = Get-SandboxWindow
 
     $restored = $false
     if ([SbxHost]::IsIconic($hwnd)) {
@@ -635,8 +697,8 @@ if (-not $letter) { throw 'image mounted but no drive letter appeared' }
 # ---------------------------------------------------------------- host actions
 switch ($Action.ToLowerInvariant()) {
     'help' {
-        Out-Json ([ordered]@{ ok = $true; usage = 'sbx.ps1 <action> [-param value]...'; hostActions = 'check start attach stop status run host_screenshot push pull update-agent logs call secure-shot secure-click secure-type secure-keys secure-move secure-desktop secure-sas'
-            agentActions = 'ping info exec job_start job_status job_stop launch screen screenshot cursor move click mouse_down mouse_up drag scroll type keys key_down key_up windows window wait_window foreground ui_tree ui_find ui_invoke ui_set_value clipboard_get clipboard_set ls read_text write_text copy delete ps kill sleep secure_arm secure_status secure_sas uac restart_agent stop_agent shutdown'
+        Out-Json ([ordered]@{ ok = $true; usage = 'sbx.ps1 <action> [-param value]...'; hostActions = 'check start attach stop status run host_screenshot host_click host_drag host_move push pull update-agent logs call secure-shot secure-click secure-type secure-keys secure-move secure-desktop secure-sas'
+            agentActions = 'ping info exec job_start job_status job_stop launch screen screenshot cursor move click mouse_down mouse_up drag scroll type keys key_down key_up windows window wait_window foreground ui_tree hit_test ui_find ui_invoke ui_set_value clipboard_get clipboard_set ls read_text write_text copy delete ps kill sleep secure_arm secure_status secure_sas uac restart_agent stop_agent shutdown'
             reference = (Join-Path $SkillDir 'references\actions.md') })
     }
     'check' {
@@ -659,6 +721,11 @@ switch ($Action.ToLowerInvariant()) {
     'start' { Out-Json (Start-Sandbox ([double](Get-Param 'timeout' 240))) }
     'attach' { Out-Json (Invoke-Attach ([double](Get-Param 'timeout' 240))) }
     { $_ -in 'host_screenshot', 'host-screenshot' } { try { $hs = Save-HostScreenshot } catch { Fail $_.Exception.Message }; Out-Json ([ordered]@{ ok = $true; action = 'host_screenshot'; result = $hs }) }
+    { $_ -match '^host[-_](click|drag|move)$' } {
+        $kind = ($Action -replace '^host[-_]', '').ToLowerInvariant()
+        try { $hr = Invoke-HostInput $kind } catch { Fail $_.Exception.Message }
+        Out-Json ([ordered]@{ ok = $true; action = "host_$kind"; result = $hr })
+    }
     'run' { Invoke-Run }
     'stop' {
         $how = 'none'

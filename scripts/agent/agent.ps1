@@ -42,6 +42,7 @@ function Use-Uia {
     if (-not $script:UiaLoaded) {
         Add-Type -AssemblyName UIAutomationClient
         Add-Type -AssemblyName UIAutomationTypes
+        Add-Type -AssemblyName WindowsBase
         $script:UiaLoaded = $true
     }
 }
@@ -376,25 +377,252 @@ function Move-Mouse([int]$x, [int]$y, [int]$steps = 0, [int]$durationMs = 0) {
 }
 function Get-Cursor { $pt = New-Object SbxNative+POINT; [void][SbxNative]::GetCursorPos([ref]$pt); return @{ x = $pt.X; y = $pt.Y } }
 
+# ---------------------------------------------------------------- input fallbacks
+# SendInput can be refused or silently dropped: UIPI (target more elevated than the agent, e.g. an
+# elevated installer while UAC is on and the agent runs at medium), BlockInput, a clipped cursor,
+# or apps that ignore injected input. Each mouse action can therefore go through several methods:
+#   input   - SendInput from the agent (real cursor; default)
+#   secure  - the SYSTEM helper's SendInput (crosses UIPI; also the only way onto the secure desktop)
+#   uia     - UI Automation pattern on the element at the point (Invoke/Toggle/Select/Expand)
+#   message - window messages to the window at the point (BM_CLICK for buttons, else WM_*BUTTON*)
+$script:VerifySettleMs = 400
+$script:AgentIL = -1; try { $script:AgentIL = [SbxNative]::IntegrityOf(0) } catch {}
+function Get-IlName([int]$rid) {
+    if ($rid -lt 0) { return 'unknown' }
+    foreach ($e in @(@(0x5000, 'protected'), @(0x4000, 'system'), @(0x3000, 'high'), @(0x2100, 'medium+'), @(0x2000, 'medium'), @(0x1000, 'low'))) { if ($rid -ge $e[0]) { return $e[1] } }
+    return 'untrusted'
+}
+function Get-PointTarget([int]$x, [int]$y) {
+    $h = [SbxNative]::WindowAt($x, $y)
+    $t = [ordered]@{ x = $x; y = $y; hwnd = $null }
+    if ($h -eq [IntPtr]::Zero) { return $t }
+    $root = [SbxNative]::GetAncestor($h, 2)   # GA_ROOT
+    if ($root -eq [IntPtr]::Zero) { $root = $h }
+    $procId = [uint32]0; [void][SbxNative]::GetWindowThreadProcessId($h, [ref]$procId)
+    $pname = $null; try { $pname = (Get-Process -Id $procId -ErrorAction Stop).ProcessName } catch {}
+    $il = [SbxNative]::IntegrityOf([int]$procId)
+    $t.hwnd = $h.ToInt64(); $t.class = [SbxNative]::ClassOf($h); $t.text = [SbxNative]::WindowText($h)
+    $t.enabled = [SbxNative]::IsWindowEnabled($h)
+    $t.root = [ordered]@{ hwnd = $root.ToInt64(); title = [SbxNative]::WindowText($root); class = [SbxNative]::ClassOf($root); enabled = [SbxNative]::IsWindowEnabled($root) }
+    $t.pid = $procId; $t.process = $pname
+    $t.integrity = Get-IlName $il; $t.agentIntegrity = Get-IlName $script:AgentIL
+    # UIPI: unknown target level (OpenProcess refused) almost always means a more privileged process
+    $t.uipiBlocked = ($script:AgentIL -ge 0 -and ($il -gt $script:AgentIL -or ($il -lt 0 -and $script:AgentIL -lt 0x3000)))
+    $t.foreground = ([SbxNative]::GetForegroundWindow() -eq $root)
+    return $t
+}
+function Get-InputFacts {
+    $c = New-Object SbxNative+RECT; [void][SbxNative]::GetClipCursor([ref]$c)
+    $vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
+    $clipped = ($c.Left -gt $vs.Left -or $c.Top -gt $vs.Top -or $c.Right -lt $vs.Right -or $c.Bottom -lt $vs.Bottom)
+    $f = [ordered]@{ cursor = (Get-Cursor); cursorClipped = $clipped; inputDesktop = (Get-InputDesktopName); secureHelper = (Test-SecureHelperAlive); agentIntegrity = (Get-IlName $script:AgentIL) }
+    if ($clipped) { $f.clipRect = @{ x = $c.Left; y = $c.Top; width = $c.Right - $c.Left; height = $c.Bottom - $c.Top } }
+    return $f
+}
+# MD5 of the screen pixels of a rect, for -verify (did anything visibly change?)
+function Get-AreaHash($rect) {
+    $vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
+    $l = [Math]::Max($rect.x, $vs.Left); $t = [Math]::Max($rect.y, $vs.Top)
+    $r = [Math]::Min($rect.x + $rect.width, $vs.Right); $b = [Math]::Min($rect.y + $rect.height, $vs.Bottom)
+    if ($r -le $l -or $b -le $t) { return '' }
+    $bmp = New-Object System.Drawing.Bitmap ($r - $l), ($b - $t)
+    try {
+        $g = [System.Drawing.Graphics]::FromImage($bmp); try { $g.CopyFromScreen($l, $t, 0, 0, $bmp.Size) } finally { $g.Dispose() }
+        $ms = New-Object IO.MemoryStream; try { $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Bmp); $md5 = [Security.Cryptography.MD5]::Create(); try { return [BitConverter]::ToString($md5.ComputeHash($ms.ToArray())) } finally { $md5.Dispose() } } finally { $ms.Dispose() }
+    } catch { return '' } finally { $bmp.Dispose() }
+}
+function Get-VerifyRect($target, [int]$x, [int]$y) {
+    if ($target.root -and $target.root.hwnd) {
+        $r = New-Object SbxNative+RECT
+        if ([SbxNative]::GetWindowRect([IntPtr][int64]$target.root.hwnd, [ref]$r) -and ($r.Right - $r.Left) -gt 0) { return @{ x = $r.Left; y = $r.Top; width = $r.Right - $r.Left; height = $r.Bottom - $r.Top } }
+    }
+    return @{ x = $x - 200; y = $y - 150; width = 400; height = 300 }
+}
+function Test-CursorAt([int]$x, [int]$y) {
+    $c = Get-Cursor
+    if ([Math]::Abs($c.x - $x) -gt 1 -or [Math]::Abs($c.y - $y) -gt 1) {
+        $why = 'the cursor is clipped (ClipCursor), input is blocked (BlockInput), or the point is off-screen'
+        throw "SetCursorPos($x,$y) left the cursor at ($($c.x),$($c.y)): $why"
+    }
+}
+
+# Element at a point that a UIA pattern can act on (the element itself or a near ancestor), or $null.
+function Get-UiaActionable([int]$x, [int]$y) {
+    Use-Uia
+    $el = [System.Windows.Automation.AutomationElement]::FromPoint((New-Object System.Windows.Point $x, $y))
+    $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+    for ($i = 0; $null -ne $el -and $i -lt 4; $i++) {
+        foreach ($pat in @([System.Windows.Automation.InvokePattern]::Pattern, [System.Windows.Automation.TogglePattern]::Pattern, [System.Windows.Automation.SelectionItemPattern]::Pattern, [System.Windows.Automation.ExpandCollapsePattern]::Pattern)) {
+            $obj = $null; if ($el.TryGetCurrentPattern($pat, [ref]$obj)) { return @{ element = $el; pattern = $pat; obj = $obj } }
+        }
+        $el = $walker.GetParent($el)
+    }
+    return $null
+}
+function Invoke-UiaPattern($a) {
+    switch ($a.pattern.ProgrammaticName) {
+        'InvokePatternIdentifiers.Pattern' { $a.obj.Invoke() }
+        'TogglePatternIdentifiers.Pattern' { $a.obj.Toggle() }
+        'SelectionItemPatternIdentifiers.Pattern' { $a.obj.Select() }
+        'ExpandCollapsePatternIdentifiers.Pattern' { if ($a.obj.Current.ExpandCollapseState -eq 'Collapsed') { $a.obj.Expand() } else { $a.obj.Collapse() } }
+    }
+    return ($a.pattern.ProgrammaticName -replace 'PatternIdentifiers.Pattern', '')
+}
+
+# Runs $ops (ordered name -> scriptblock) until one succeeds; with $verify, a method that leaves the
+# target area's pixels unchanged counts as "no effect" and the next one is tried. Throws if all fail.
+function Invoke-WithFallback([System.Collections.Specialized.OrderedDictionary]$ops, $target, [bool]$verify, [string]$what) {
+    $attempts = New-Object System.Collections.ArrayList
+    $vr = $null; if ($verify) { $vr = Get-VerifyRect $target $target.x $target.y }
+    foreach ($name in @($ops.Keys)) {
+        $before = if ($verify) { Get-AreaHash $vr } else { $null }
+        try {
+            $detail = & $ops[$name]
+            $a = [ordered]@{ method = $name; ok = $true }; if ($detail) { $a.detail = $detail }
+            if ($verify) {
+                Start-Sleep -Milliseconds ([int]$script:VerifySettleMs)
+                $after = Get-AreaHash $vr
+                $a.changed = ($before -eq '' -or $after -eq '' -or $before -ne $after)
+                if (-not $a.changed) { $a.ok = $false; $a.error = 'no visible change in the target window'; [void]$attempts.Add($a); continue }
+            }
+            [void]$attempts.Add($a)
+            return @{ method = $name; attempts = $attempts.ToArray() }
+        } catch {
+            [void]$attempts.Add([ordered]@{ method = $name; ok = $false; error = $_.Exception.Message })
+        }
+    }
+    $summary = ($attempts | ForEach-Object { "$($_.method): $($_.error)" }) -join ' | '
+    $ex = New-Object Exception "$what failed with every method ($summary). Run 'hit_test -x $($target.x) -y $($target.y)' to see what is at the point; 'host_click' sends the click from the host instead."
+    throw $ex
+}
+
+# Method order for a mouse action. Explicit -method wins; auto skips what cannot work.
+function Get-MouseMethods($p, $target, [string[]]$supported) {
+    $m = ([string](P $p 'method' 'auto')).ToLowerInvariant()
+    if ($m -ne 'auto') {
+        if ($m -notin $supported) { throw "method '$m' is not available here (use one of: auto, $($supported -join ', '))" }
+        return @($m)
+    }
+    $order = @('input', 'secure', 'uia', 'message') | Where-Object { $_ -in $supported }
+    if ($target.uipiBlocked) {
+        # the agent's SendInput/messages/UIA are dropped by UIPI; only the SYSTEM helper gets through
+        $order = @($order | Where-Object { $_ -eq 'secure' }) + @($order | Where-Object { $_ -ne 'secure' })
+    }
+    if (-not (Test-SecureHelperAlive)) { $order = @($order | Where-Object { $_ -ne 'secure' }) }
+    return @($order)
+}
+
 function Invoke-Click($p) {
-    if ($null -ne (P $p 'x') -and $null -ne (P $p 'y')) { Move-Mouse ([int]$p.x) ([int]$p.y); Start-Sleep -Milliseconds 30 }
+    $hasXY = ($null -ne (P $p 'x') -and $null -ne (P $p 'y'))
+    $c = Get-Cursor; $x = if ($hasXY) { [int]$p.x } else { $c.x }; $y = if ($hasXY) { [int]$p.y } else { $c.y }
     $btn = [string](P $p 'button' 'left')
     $count = [int](P $p 'count' 1); if (B (P $p 'double' $false)) { $count = 2 }
     $mods = Get-Vks ([string](P $p 'modifiers' ''))
-    foreach ($m in $mods) { [SbxNative]::KeyEvent($m, $true) }
-    try {
-        for ($i = 0; $i -lt $count; $i++) { [SbxNative]::MouseButton($btn, $true); Start-Sleep -Milliseconds 20; [SbxNative]::MouseButton($btn, $false); if ($i -lt $count - 1) { Start-Sleep -Milliseconds 60 } }
-    } finally { [array]::Reverse($mods); foreach ($m in $mods) { [SbxNative]::KeyEvent($m, $false) } }
-    return @{ cursor = (Get-Cursor); button = $btn; count = $count }
+    $target = Get-PointTarget $x $y
+    $supported = @('input', 'secure', 'uia', 'message')
+    if ($mods.Count -gt 0) { $supported = @('input', 'message') }            # helper/UIA cannot hold modifiers
+    elseif ($btn -ne 'left' -or $count -ne 1) { $supported = @('input', 'secure', 'message') }
+    $methods = Get-MouseMethods $p $target $supported
+    $ops = [ordered]@{}
+    foreach ($m in $methods) {
+        switch ($m) {
+            'input' { $ops.input = {
+                if ($hasXY) { Move-Mouse $x $y; Start-Sleep -Milliseconds 30; Test-CursorAt $x $y }
+                if ($target.uipiBlocked) { throw "target '$($target.process)' runs at $($target.integrity) integrity, above the agent ($($target.agentIntegrity)); Windows (UIPI) drops the agent's input to it" }
+                foreach ($k in $mods) { [SbxNative]::KeyEvent($k, $true) }
+                try {
+                    for ($i = 0; $i -lt $count; $i++) { [SbxNative]::MouseButton($btn, $true); Start-Sleep -Milliseconds 20; [SbxNative]::MouseButton($btn, $false); if ($i -lt $count - 1) { Start-Sleep -Milliseconds 60 } }
+                } finally { $r = @($mods); [array]::Reverse($r); foreach ($k in $r) { [SbxNative]::KeyEvent($k, $false) } }
+            } }
+            'secure' { $ops.secure = { Invoke-Secure 'click' @{ x = $x; y = $y; button = $btn; count = $count } | Out-Null; 'SYSTEM helper SendInput' } }
+            'uia' { $ops.uia = {
+                $a = Get-UiaActionable $x $y
+                if (-not $a) { throw 'no element at the point supports Invoke/Toggle/SelectionItem/ExpandCollapse' }
+                $how = Invoke-UiaPattern $a; "$how on '$($a.element.Current.Name)' ($($a.element.Current.ControlType.ProgrammaticName -replace '^ControlType\.', ''))"
+            } }
+            'message' { $ops.message = {
+                if (-not $target.hwnd) { throw 'no window at the point' }
+                $h = [IntPtr][int64]$target.hwnd
+                if ($target.class -match '(^|\.)button(\.|$)' -and $btn -eq 'left' -and $count -eq 1 -and $mods.Count -eq 0) { [SbxNative]::ButtonClick($h); return 'BM_CLICK' }
+                [SbxNative]::MessageClick($h, $x, $y, $btn, $count, [SbxNative]::ModFlags($mods)); 'WM_*BUTTON* messages'
+            } }
+        }
+    }
+    $r = Invoke-WithFallback $ops $target (B (P $p 'verify' $false)) 'click'
+    $res = [ordered]@{ cursor = (Get-Cursor); button = $btn; count = $count; method = $r.method; target = $target }
+    if (@($r.attempts).Count -gt 1 -or $r.method -ne 'input') { $res.attempts = $r.attempts }
+    if ($r.method -in 'uia', 'message') { $res.note = "Clicked without moving the cursor ($($r.method)). Take a screenshot to confirm the effect." }
+    return $res
 }
 
 function Invoke-Drag($p) {
     $btn = [string](P $p 'button' 'left'); $steps = [int](P $p 'steps' 20); $dur = [int](P $p 'duration' 300)
-    Move-Mouse ([int](Need $p 'x1')) ([int](Need $p 'y1')); Start-Sleep -Milliseconds 50
-    [SbxNative]::MouseButton($btn, $true); Start-Sleep -Milliseconds 80
-    try { Move-Mouse ([int](Need $p 'x2')) ([int](Need $p 'y2')) $steps $dur; Start-Sleep -Milliseconds 80 }
-    finally { [SbxNative]::MouseButton($btn, $false) }
-    return @{ cursor = (Get-Cursor) }
+    $x1 = [int](Need $p 'x1'); $y1 = [int](Need $p 'y1'); $x2 = [int](Need $p 'x2'); $y2 = [int](Need $p 'y2')
+    $target = Get-PointTarget $x1 $y1
+    $ops = [ordered]@{}
+    foreach ($m in (Get-MouseMethods $p $target @('input', 'message'))) {
+        if ($m -eq 'input') { $ops.input = {
+            if ($target.uipiBlocked) { throw "target '$($target.process)' runs at $($target.integrity) integrity, above the agent; UIPI drops its input" }
+            Move-Mouse $x1 $y1; Start-Sleep -Milliseconds 50; Test-CursorAt $x1 $y1
+            [SbxNative]::MouseButton($btn, $true); Start-Sleep -Milliseconds 80
+            try { Move-Mouse $x2 $y2 $steps $dur; Start-Sleep -Milliseconds 80 } finally { [SbxNative]::MouseButton($btn, $false) }
+        } }
+        if ($m -eq 'message') { $ops.message = {
+            if (-not $target.hwnd) { throw 'no window at the start point' }
+            [SbxNative]::MessageDrag([IntPtr][int64]$target.hwnd, $x1, $y1, $x2, $y2, $btn, $steps, $dur, 0); 'WM_MOUSEMOVE/BUTTON messages to the window at the start point'
+        } }
+    }
+    $r = Invoke-WithFallback $ops $target (B (P $p 'verify' $false)) 'drag'
+    $res = [ordered]@{ cursor = (Get-Cursor); method = $r.method }
+    if (@($r.attempts).Count -gt 1 -or $r.method -ne 'input') { $res.attempts = $r.attempts; $res.target = $target }
+    return $res
+}
+
+function Invoke-Scroll($p) {
+    $hasXY = ($null -ne (P $p 'x') -and $null -ne (P $p 'y'))
+    $c = Get-Cursor; $x = if ($hasXY) { [int]$p.x } else { $c.x }; $y = if ($hasXY) { [int]$p.y } else { $c.y }
+    $clicks = [int](P $p 'clicks' -3); $hz = B (P $p 'horizontal' $false)
+    $target = Get-PointTarget $x $y
+    $ops = [ordered]@{}
+    foreach ($m in (Get-MouseMethods $p $target @('input', 'message'))) {
+        if ($m -eq 'input') { $ops.input = {
+            if ($target.uipiBlocked) { throw "target '$($target.process)' runs at $($target.integrity) integrity, above the agent; UIPI drops its input" }
+            if ($hasXY) { Move-Mouse $x $y; Start-Sleep -Milliseconds 30; Test-CursorAt $x $y }
+            [SbxNative]::Wheel($clicks, $hz)
+        } }
+        if ($m -eq 'message') { $ops.message = {
+            if (-not $target.hwnd) { throw 'no window at the point' }
+            [SbxNative]::MessageWheel([IntPtr][int64]$target.hwnd, $x, $y, $clicks, $hz, 0); 'WM_MOUSEWHEEL'
+        } }
+    }
+    $r = Invoke-WithFallback $ops $target (B (P $p 'verify' $false)) 'scroll'
+    $res = [ordered]@{ cursor = (Get-Cursor); clicks = $clicks; method = $r.method }
+    if (@($r.attempts).Count -gt 1 -or $r.method -ne 'input') { $res.attempts = $r.attempts; $res.target = $target }
+    return $res
+}
+
+function Invoke-HitTest($p) {
+    $c = Get-Cursor
+    $x = [int](P $p 'x' $c.x); $y = [int](P $p 'y' $c.y)
+    $t = Get-PointTarget $x $y
+    $res = [ordered]@{ target = $t; input = (Get-InputFacts) }
+    try {
+        Use-Uia
+        $el = [System.Windows.Automation.AutomationElement]::FromPoint((New-Object System.Windows.Point $x, $y))
+        if ($el) { $res.uia = ConvertTo-UiNode $el }
+        $a = Get-UiaActionable $x $y
+        if ($a) { $res.uiaActionable = [ordered]@{ pattern = ($a.pattern.ProgrammaticName -replace 'PatternIdentifiers.Pattern', ''); element = (ConvertTo-UiNode $a.element) } }
+    } catch { $res.uiaError = $_.Exception.Message }
+    $hints = @()
+    if (-not $t.hwnd) { $hints += 'No window at this point (off-screen or the desktop is not ours).' }
+    if ($t.uipiBlocked) { $hints += $(if ($res.input.secureHelper) { "Target runs at $($t.integrity) integrity, above the agent ($($t.agentIntegrity)): click auto-routes through the SYSTEM helper (-method secure)." } else { "Target runs at $($t.integrity) integrity, above the agent ($($t.agentIntegrity)), and the SYSTEM helper is not running: use host_click (input from the host), or restart the sandbox so the helper is armed." }) }
+    if ($t.hwnd -and -not $t.enabled) { $hints += 'The control at this point is disabled; clicks will be ignored until it is enabled.' }
+    if ($t.root -and -not $t.root.enabled) { $hints += 'Its window is disabled, usually because a modal dialog is open; find and answer that dialog first.' }
+    if ($res.input.cursorClipped) { $hints += 'The cursor is clipped (ClipCursor): SendInput clicks outside clipRect land at its edge; use -method message or uia.' }
+    if ($res.input.inputDesktop -ne 'Default') { $hints += "Input desktop is '$($res.input.inputDesktop)' (UAC / lock / Ctrl+Alt+Del): use secure-shot / secure-click." }
+    if ($hints.Count -eq 0) { $hints += 'Nothing here blocks SendInput. If a click still has no effect, the app may ignore injected input: try -method uia, -method message, or host_click.' }
+    $res.hints = $hints
+    return $res
 }
 
 # ---------------------------------------------------------------- keyboard
@@ -659,6 +887,17 @@ function Test-UseSecure($p) {
     if ((Get-InputDesktopName) -ne 'Default') { return $true }
     return $false
 }
+# Keyboard input goes to the foreground window; when that belongs to a more elevated process UIPI
+# drops the agent's SendInput without an error, so send it through the SYSTEM helper instead.
+function Test-ForegroundAboveAgent($p) {
+    if ((B (P $p 'direct' $false)) -or $script:AgentIL -lt 0) { return $false }
+    $fg = [SbxNative]::GetForegroundWindow(); if ($fg -eq [IntPtr]::Zero) { return $false }
+    $procId = [uint32]0; [void][SbxNative]::GetWindowThreadProcessId($fg, [ref]$procId)
+    $il = [SbxNative]::IntegrityOf([int]$procId)
+    if (-not ($il -gt $script:AgentIL -or ($il -lt 0 -and $script:AgentIL -lt 0x3000))) { return $false }
+    if (Test-SecureHelperAlive) { Log "keyboard: foreground pid $procId is above the agent's integrity; routing through the secure helper"; return $true }
+    throw "The foreground window (pid $procId) runs at a higher integrity level than the agent, so Windows drops the agent's keystrokes (UIPI), and the SYSTEM helper is not running. Restart the sandbox so the helper is armed, or pass -direct to send anyway."
+}
 function Invoke-Secure($op, $params, [double]$timeoutSec = 15) {
     if (-not (Test-SecureHelperAlive)) {
         throw "Secure helper is not running. It must be armed while the agent is elevated (start/restart the sandbox, or run action 'secure_arm' before raising UAC). Input desktop is '$(Get-InputDesktopName)'."
@@ -703,10 +942,14 @@ function Initialize-Secure {
     $broker = Join-Path $PSScriptRoot 'secure-broker.ps1'
     if (-not (Test-Path $broker)) { return @{ armed = $false; reason = 'secure-broker.ps1 missing' } }
     $existing = $null; try { $existing = Get-ScheduledTask -TaskName 'SbxSecure' -ErrorAction SilentlyContinue } catch {}
+    # AtStartup fires before the mapped bridge folder is mounted, so the task waits (up to 10 min)
+    # for the broker script to appear instead of failing once and never coming back after a reboot.
+    $bootArg = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command `"for (`$i = 0; `$i -lt 600 -and -not (Test-Path '$broker'); `$i++) { Start-Sleep 1 }; & '$broker' -Bridge '$Bridge'`""
+    if ($existing -and $script:IsElevated -and $existing.Actions[0].Arguments -ne $bootArg) { $existing = $null }   # re-register an older definition
     if (-not $existing) {
         if (-not $script:IsElevated) { Log 'secure: not elevated and no SbxSecure task; cannot arm'; return @{ armed = $false; reason = 'not elevated' } }
         try {
-            $arg = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$broker`" -Bridge `"$Bridge`""
+            $arg = $bootArg
             $act = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arg
             $pr = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
             $trg = New-ScheduledTaskTrigger -AtStartup
@@ -802,17 +1045,15 @@ function Invoke-Action($req) {
         'mouse_down' { if ($null -ne (P $p 'x')) { Move-Mouse ([int]$p.x) ([int]$p.y) }; [SbxNative]::MouseButton([string](P $p 'button' 'left'), $true); return @{ cursor = (Get-Cursor) } }
         'mouse_up' { if ($null -ne (P $p 'x')) { Move-Mouse ([int]$p.x) ([int]$p.y) }; [SbxNative]::MouseButton([string](P $p 'button' 'left'), $false); return @{ cursor = (Get-Cursor) } }
         'drag' { return (Invoke-Drag $p) }
-        'scroll' {
-            if ($null -ne (P $p 'x')) { Move-Mouse ([int]$p.x) ([int]$p.y); Start-Sleep -Milliseconds 30 }
-            [SbxNative]::Wheel([int](P $p 'clicks' -3), (B (P $p 'horizontal' $false))); return @{ cursor = (Get-Cursor); clicks = [int](P $p 'clicks' -3) }
-        }
+        'scroll' { return (Invoke-Scroll $p) }
+        'hit_test' { return (Invoke-HitTest $p) }
         'type' {
             $t = [string](Need $p 'text')
-            if (Test-UseSecure $p) { return (Invoke-Secure 'type' @{ text = $t }) }
+            if ((Test-UseSecure $p) -or (Test-ForegroundAboveAgent $p)) { return (Invoke-Secure 'type' @{ text = $t }) }
             [SbxNative]::TypeText($t, [int](P $p 'delay' 0)); return @{ typed = $t.Length }
         }
         'keys' {
-            if (Test-UseSecure $p) {
+            if ((Test-UseSecure $p) -or (Test-ForegroundAboveAgent $p)) {
                 $keys = [string](Need $p 'keys'); $sent = @()
                 for ($r = 0; $r -lt [int](P $p 'repeat' 1); $r++) {
                     foreach ($combo in ($keys -split '\s+' | Where-Object { $_ -ne '' })) {
