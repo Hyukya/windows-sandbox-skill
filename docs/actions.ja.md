@@ -102,6 +102,11 @@
 | `delete` | `path`* | 再帰的に削除 |
 | `clipboard_get` / `clipboard_set` | `text` | サンドボックスのクリップボード |
 
+### ネットワーク
+| アクション | パラメーター | 説明 |
+|---|---|---|
+| `network` | `state on\|off\|status`(既定 `status`)、`timeout 30`、`check true`、`probe 1.1.1.1:443` | 実行中にゲストのネットワーク アダプターを無効化/有効化する(再起動不要)。`off` はホスト↔サンドボックスを含むすべての IP 通信を遮断する。ブリッジはマップされたフォルダーなので、オフの間もエージェント・マップされたフォルダー・push/pull・クリップボード共有は動作する。`on` は IPv4 アドレスを得るまで最大 `timeout` 秒待つ。`state`(`on`/`off`/`none`)、`changed`、`adapters[{name,description,status}]`、`ipv4`、`ready`(`on` の後)、`internet`(`probe` への実際の TCP 接続確認、`-check false` で省略)を返す。状態の変更には昇格したエージェントが必要。`-noNetwork` で起動したサンドボックスにはアダプターがなく(`none`)、`on` は失敗する |
+
 ### エージェントのライフサイクル
 | アクション | 説明 |
 |---|---|

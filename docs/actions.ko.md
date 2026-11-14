@@ -102,6 +102,11 @@
 | `delete` | `path`* | 재귀 삭제 |
 | `clipboard_get` / `clipboard_set` | `text` | 샌드박스 클립보드 |
 
+### 네트워크
+| 액션 | 파라미터 | 설명 |
+|---|---|---|
+| `network` | `state on\|off\|status`(기본 `status`), `timeout 30`, `check true`, `probe 1.1.1.1:443` | 실행 중에 게스트 네트워크 어댑터를 끄거나 켬(재시작 없음). `off`는 호스트↔샌드박스를 포함한 모든 IP 통신을 끊음. 브리지는 매핑 폴더라서 꺼져 있어도 에이전트, 매핑 폴더, push/pull, 클립보드 공유는 계속 동작. `on`은 IPv4 주소를 받을 때까지 최대 `timeout`초 대기. `state`(`on`/`off`/`none`), `changed`, `adapters[{name,description,status}]`, `ipv4`, `ready`(`on` 후), `internet`(`probe`로 실제 TCP 연결 확인, `-check false`로 생략) 반환. 상태 변경에는 관리자 에이전트 필요. `-noNetwork`로 시작한 샌드박스는 어댑터가 없어서(`none`) `on`이 실패 |
+
 ### 보안 데스크톱 (UAC / 잠금 화면 / Ctrl+Alt+Del)
 SYSTEM 도우미(예약 작업 `SbxSecure`, **관리자 상태**의 샌드박스 시작 시 자동 상주, AtStartup 트리거로 재부팅에도 유지)가 대화형 세션에서 돌며, 현재 활성 데스크톱이 무엇이든 캡처/클릭/입력한다 — 에이전트 자신은 닿지 못하는 보안 데스크톱까지. 위의 호스트 직접 `secure-*` 액션으로 구동하거나(프롬프트가 에이전트를 막을 때 권장), 에이전트 자동 라우팅에 맡긴다(입력 데스크톱이 `Default`가 아니면 `screenshot`/`click`/`type`/`keys`가 도우미로 자동 전달; `-secure`로 강제, `-direct`로 직접 경로 유지).
 

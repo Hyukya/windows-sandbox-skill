@@ -102,6 +102,11 @@ Target window: `hwnd|title|process` (foreground window if omitted). Element sear
 | `delete` | `path`* | Recursive delete |
 | `clipboard_get` / `clipboard_set` | `text` | Sandbox clipboard |
 
+### Network
+| Action | Parameters | Description |
+|---|---|---|
+| `network` | `state on\|off\|status` (default `status`), `timeout 30`, `check true`, `probe 1.1.1.1:443` | Disables/enables the guest's network adapter at runtime (no restart). `off` cuts all IP traffic, host↔sandbox included. The bridge is a mapped folder, so the agent, mapped folders, push/pull and clipboard sharing keep working while it is off. `on` waits up to `timeout` s for an IPv4 address. Returns `state` (`on`/`off`/`none`), `changed`, `adapters[{name,description,status}]`, `ipv4`, `ready` (after `on`), `internet` (a real TCP probe to `probe`; skip with `-check false`). Changing the state needs an elevated agent. A sandbox started with `-noNetwork` has no adapter (`none`), and `on` fails |
+
 ### Secure desktop (UAC / lock screen / Ctrl+Alt+Del)
 A SYSTEM helper (scheduled task `SbxSecure`, armed automatically at an **elevated** sandbox start, with an AtStartup trigger so it survives reboots) runs in the interactive session and can screenshot/click/type on whatever desktop is currently active — including the secure desktop that the agent itself cannot reach. Drive it either with the host-direct `secure-*` actions above (preferred when a prompt is blocking the agent) or let the agent auto-route (`screenshot`/`click`/`type`/`keys` go to the helper automatically when the input desktop is not `Default`; force with `-secure`, or stay direct with `-direct`).
 

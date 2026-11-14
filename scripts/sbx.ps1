@@ -698,7 +698,7 @@ if (-not $letter) { throw 'image mounted but no drive letter appeared' }
 switch ($Action.ToLowerInvariant()) {
     'help' {
         Out-Json ([ordered]@{ ok = $true; usage = 'sbx.ps1 <action> [-param value]...'; hostActions = 'check start attach stop status run host_screenshot host_click host_drag host_move push pull update-agent logs call secure-shot secure-click secure-type secure-keys secure-move secure-desktop secure-sas'
-            agentActions = 'ping info exec job_start job_status job_stop launch screen screenshot cursor move click mouse_down mouse_up drag scroll type keys key_down key_up windows window wait_window foreground ui_tree hit_test ui_find ui_invoke ui_set_value clipboard_get clipboard_set ls read_text write_text copy delete ps kill sleep secure_arm secure_status secure_sas uac restart_agent stop_agent shutdown'
+            agentActions = 'ping info exec job_start job_status job_stop launch screen screenshot cursor move click mouse_down mouse_up drag scroll type keys key_down key_up windows window wait_window foreground ui_tree hit_test ui_find ui_invoke ui_set_value clipboard_get clipboard_set ls read_text write_text copy delete ps kill sleep secure_arm secure_status secure_sas uac network restart_agent stop_agent shutdown'
             reference = (Join-Path $SkillDir 'references\actions.md') })
     }
     'check' {

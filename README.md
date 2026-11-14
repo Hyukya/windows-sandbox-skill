@@ -22,6 +22,7 @@ host: sbx.ps1 ──JSON──▶ %USERPROFILE%\WinSandboxBridge ═(mapped fold
 | UI Automation | `ui_tree` `ui_find` `ui_invoke` `ui_set_value` |
 | Secure desktop | `uac` (prompt mode), `secure-shot` `secure-click` `secure-type` `secure-keys` `secure-sas` — screenshot and click the UAC prompt, lock screen and Ctrl+Alt+Del |
 | Files & clipboard | `push` `pull` `ls` `read_text` `write_text` `copy` `delete` `clipboard_get` `clipboard_set` |
+| Network | `network -state off\|on` — block or unblock the sandbox's network at runtime, without a restart (the agent keeps working while it is off) |
 
 See [references/actions.md](references/actions.md) for every parameter.
 

@@ -997,6 +997,62 @@ function Set-UacPolicy($p) {
     return $res
 }
 
+# ---------------------------------------------------------------- network on/off
+# Disables/enables the guest's network adapter(s). The bridge is a mapped folder (not the NIC),
+# so the agent keeps working while the network is off. Loopback is unaffected.
+function Get-NetAdapters {
+    $a = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue)
+    if ($a.Count -eq 0) { $a = @(Get-NetAdapter -ErrorAction SilentlyContinue) }
+    return $a
+}
+function Get-GuestIpv4 {
+    return @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object {
+        $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' -and "$($_.AddressState)" -eq 'Preferred' } | ForEach-Object { $_.IPAddress })
+}
+function Test-TcpProbe([string]$probe, [int]$ms = 2000) {
+    $hostName, $port = $probe -split ':', 2; if (-not $port) { $port = 443 }
+    $c = New-Object Net.Sockets.TcpClient
+    try { return ($c.ConnectAsync($hostName, [int]$port).Wait($ms) -and $c.Connected) } catch { return $false } finally { $c.Dispose() }
+}
+function Invoke-Network($p) {
+    $want = ([string](P $p 'state' 'status')).ToLowerInvariant()
+    if ($want -in 'enable', 'enabled', 'up', 'true', '1', 'unblock') { $want = 'on' }
+    if ($want -in 'disable', 'disabled', 'down', 'false', '0', 'block') { $want = 'off' }
+    if ($want -notin 'on', 'off', 'status') { throw "Unknown network state '$want' (on|off|status)" }
+    $adapters = Get-NetAdapters
+    $sw = [Diagnostics.Stopwatch]::StartNew(); $changed = $false; $ready = $null
+    if ($want -ne 'status') {
+        if (-not $script:IsElevated) { throw 'Turning the network on/off needs an elevated agent (the default sandbox agent is elevated; it is not after uac prompt|desktop|allow + reboot).' }
+        if ($adapters.Count -eq 0) {
+            if ($want -eq 'off') { $want = 'status' }  # nothing to block: already offline
+            else { throw 'This sandbox has no network adapter (it was started with -noNetwork). Networking cannot be added at runtime: stop it and start again without -noNetwork.' }
+        }
+    }
+    if ($want -eq 'off') {
+        $todo = @($adapters | Where-Object { "$($_.Status)" -ne 'Disabled' })
+        if ($todo.Count) { $todo | Disable-NetAdapter -Confirm:$false; $changed = $true; Log "network: disabled $(@($todo | ForEach-Object Name) -join ', ')" }
+    } elseif ($want -eq 'on') {
+        $todo = @($adapters | Where-Object { "$($_.Status)" -eq 'Disabled' })
+        if ($todo.Count) { $todo | Enable-NetAdapter -Confirm:$false; $changed = $true; Log "network: enabled $(@($todo | ForEach-Object Name) -join ', ')" }
+        # wait for DHCP to hand back an address
+        $limit = [double](P $p 'timeout' 30); $ready = $false
+        while ($sw.Elapsed.TotalSeconds -lt $limit) { if ((Get-GuestIpv4).Count) { $ready = $true; break }; Start-Sleep -Milliseconds 300 }
+    }
+    $adapters = Get-NetAdapters
+    $state = if ($adapters.Count -eq 0) { 'none' } elseif (@($adapters | Where-Object { "$($_.Status)" -ne 'Disabled' }).Count) { 'on' } else { 'off' }
+    $res = [ordered]@{ state = $state; changed = $changed
+        adapters = @($adapters | ForEach-Object { [ordered]@{ name = $_.Name; description = $_.InterfaceDescription; status = "$($_.Status)" } })
+        ipv4 = @(Get-GuestIpv4) }
+    if ($null -ne $ready) { $res.ready = $ready }
+    if (B (P $p 'check' $true)) {
+        $probe = [string](P $p 'probe' '1.1.1.1:443')
+        $res.internet = if ($state -eq 'none') { $false } else { Test-TcpProbe $probe }  # real probe, also when off
+        $res.probe = $probe
+    }
+    $res.ms = $sw.ElapsedMilliseconds
+    return $res
+}
+
 # ---------------------------------------------------------------- dispatch
 $script:ExitCode = $null
 $script:PendingReboot = $false
@@ -1072,6 +1128,7 @@ function Invoke-Action($req) {
         'secure_status' { return (Get-SecureStatus) }
         'secure_sas' { return (Invoke-Secure 'sas' @{ asUser = (B (P $p 'asUser' $false)) }) }
         'uac' { return (Set-UacPolicy $p) }
+        'network' { return (Invoke-Network $p) }
         'windows' { return @{ windows = @(Find-Windows $p) } }
         'window' { return (Invoke-WindowOp $p) }
         'wait_window' { return (Wait-Window $p) }

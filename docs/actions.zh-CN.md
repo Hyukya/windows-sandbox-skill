@@ -102,6 +102,11 @@
 | `delete` | `path`* | 递归删除 |
 | `clipboard_get` / `clipboard_set` | `text` | 沙盒剪贴板 |
 
+### 网络
+| 操作 | 参数 | 说明 |
+|---|---|---|
+| `network` | `state on\|off\|status`（默认 `status`）、`timeout 30`、`check true`、`probe 1.1.1.1:443` | 运行时禁用/启用来宾的网络适配器（无需重启）。`off` 会切断所有 IP 通信，包括主机↔沙盒。桥接是映射文件夹，因此网络关闭时代理、映射文件夹、push/pull 和剪贴板共享仍可工作。`on` 最多等待 `timeout` 秒以获取 IPv4 地址。返回 `state`（`on`/`off`/`none`）、`changed`、`adapters[{name,description,status}]`、`ipv4`、`ready`（`on` 之后）、`internet`（对 `probe` 的真实 TCP 连接检测，可用 `-check false` 跳过）。更改状态需要提权的代理。使用 `-noNetwork` 启动的沙盒没有适配器（`none`），`on` 会失败 |
+
 ### 代理生命周期
 | 操作 | 说明 |
 |---|---|

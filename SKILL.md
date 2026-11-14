@@ -110,6 +110,22 @@ $SBX ps -name 'set*' ; $SBX kill -name setup
 
 The full list of actions and parameters is in `references/actions.md`. Read it when using an action for the first time or when unsure about a parameter.
 
+## Network on/off (`network`)
+
+Block or unblock the sandbox's network at runtime, without restarting it. For example, install with the network on, then cut it to see how an app behaves offline, or cut it before running something untrusted.
+
+```bash
+$SBX network -state off      # disable the guest's network adapter -> result.internet false
+$SBX network -state on       # enable it again and wait for DHCP (-timeout 30) -> ready, ipv4, internet
+$SBX network                 # status only: state on|off|none, adapters, ipv4, internet
+```
+
+- `off` cuts **all** IP traffic, including to and from the host: host→sandbox TCP and sandbox→host DNS both stop. There is no "internet only" mode.
+- The agent bridge is a mapped folder, not the network, so every action (exec, screenshot, push/pull, …) keeps working while the network is off. Mapped folders, the sandbox window and clipboard sharing with the host keep working too, and so does loopback (`127.0.0.1`).
+- `internet` is a real TCP probe (default `1.1.1.1:443`; change it with `-probe host:port`, skip it with `-check false`).
+- It needs an elevated agent (the default). `-state off` is idempotent.
+- A sandbox started with `start -noNetwork` has no adapter at all (`state: none`), and `on` fails. Networking cannot be added at runtime, so `stop` and `start` again without `-noNetwork`. To start with no network and turn it on later, use a normal `start` followed by `network -state off`.
+
 ## When a click has no effect
 
 Input can be refused or **silently dropped** inside the guest. Do not write your own SendInput / `PostMessage` / `BM_CLICK` scripts through `exec`: the skill already has each of those paths, picks between them, and reports which one worked.
