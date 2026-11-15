@@ -22,7 +22,7 @@ host: sbx.ps1 ──JSON──▶ %USERPROFILE%\WinSandboxBridge ═(mapped fold
 | UI 自动化 | `ui_tree` `ui_find` `ui_invoke` `ui_set_value` |
 | 安全桌面 | `uac`（提示模式）、`secure-shot` `secure-click` `secure-type` `secure-keys` `secure-sas` — 截图并点击 UAC 提示、锁屏和 Ctrl+Alt+Del |
 | 文件与剪贴板 | `push` `pull` `ls` `read_text` `write_text` `copy` `delete` `clipboard_get` `clipboard_set` |
-| 网络 | `network -state off\|on` — 无需重启即可阻断或解除阻断沙盒网络（关闭期间代理仍可工作） |
+| 网络 | `network` — 无需重启，运行时即可全部阻断（`-state off`）、仅阻断互联网（`-state internet-off`，仍可访问主机）或只阻断指定地址（`-block "example.com,203.0.113.7"`）。任何状态下代理都可工作 |
 
 全部参数请参阅 [操作参考](actions.zh-CN.md)。
 

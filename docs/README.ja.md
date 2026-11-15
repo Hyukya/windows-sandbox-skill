@@ -22,7 +22,7 @@ host: sbx.ps1 ──JSON──▶ %USERPROFILE%\WinSandboxBridge ═(mapped fold
 | UI Automation | `ui_tree` `ui_find` `ui_invoke` `ui_set_value` |
 | セキュア デスクトップ | `uac`（プロンプト モード）、`secure-shot` `secure-click` `secure-type` `secure-keys` `secure-sas` — UAC プロンプト・ロック画面・Ctrl+Alt+Del をキャプチャしてクリック |
 | ファイル・クリップボード | `push` `pull` `ls` `read_text` `write_text` `copy` `delete` `clipboard_get` `clipboard_set` |
-| ネットワーク | `network -state off\|on` — 再起動せずにサンドボックスのネットワークを遮断/遮断解除(オフの間もエージェントは動作) |
+| ネットワーク | `network` — 再起動せずに実行中に、すべて遮断(`-state off`)、インターネットのみ遮断(`-state internet-off`、ホストには接続可能)、特定のアドレスのみ遮断(`-block "example.com,203.0.113.7"`)。どの状態でもエージェントは動作 |
 
 すべてのパラメーターは [アクションリファレンス](actions.ja.md)を参照してください。
 

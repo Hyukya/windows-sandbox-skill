@@ -1014,16 +1014,108 @@ function Test-TcpProbe([string]$probe, [int]$ms = 2000) {
     $c = New-Object Net.Sockets.TcpClient
     try { return ($c.ConnectAsync($hostName, [int]$port).Wait($ms) -and $c.Connected) } catch { return $false } finally { $c.Dispose() }
 }
+# --- selective blocking (Windows Firewall + hosts file; both live inside the disposable guest)
+# internet-off: one outbound block rule over every public address range. Private ranges (which hold
+# the host's NAT gateway and its DNS proxy), loopback and link-local stay reachable. Block rules
+# always win over allow rules, so this holds whatever else the firewall allows.
+$NetGroup = 'sbx-network'
+$InternetRule = 'sbx-internet-off'
+$PublicRanges = @('1.0.0.0-9.255.255.255', '11.0.0.0-126.255.255.255', '128.0.0.0-169.253.255.255',
+    '169.255.0.0-172.15.255.255', '172.32.0.0-192.167.255.255', '192.169.0.0-223.255.255.255', '2000::/3')
+$HostsFile = Join-Path $env:windir 'System32\drivers\etc\hosts'
+$HostsTag = '# sbx-block'
+
+function Get-TargetList($v) {
+    if ($null -eq $v) { return @() }
+    return @(@($v) | ForEach-Object { "$_" -split '[,;\s]+' } | Where-Object { $_ } | ForEach-Object { $_.Trim() })
+}
+function ConvertTo-BlockTarget([string]$t) {
+    # -> @{ kind = 'address'|'domain'; value = ... }  (URLs are reduced to their host name)
+    $s = $t.Trim().ToLowerInvariant()
+    if ($s -match '^[a-z][a-z0-9+.-]*://([^/?#]+)') { $s = $Matches[1] }
+    if ($s -match '^\[([0-9a-f:.]+)\](:\d+)?$') { $s = $Matches[1] }               # [v6]:port
+    elseif ($s -match '^([^:]+):\d+$') { $s = $Matches[1] }                          # host:port / v4:port
+    $ip = $null
+    if ([Net.IPAddress]::TryParse($s, [ref]$ip)) { return @{ kind = 'address'; value = $ip.ToString() } }
+    if ($s -match '^(.+)/(\d{1,3})$' -and [Net.IPAddress]::TryParse($Matches[1], [ref]$ip)) { return @{ kind = 'address'; value = $s } }
+    if ($s -match '^(.+)-(.+)$') { $a = $null; $b = $null; if ([Net.IPAddress]::TryParse($Matches[1], [ref]$a) -and [Net.IPAddress]::TryParse($Matches[2], [ref]$b)) { return @{ kind = 'address'; value = $s } } }
+    if ($s -like '*`**') { throw "Wildcards are not supported ('$t'). List each host name, e.g. example.com,www.example.com" }
+    if ($s -match '^(?=.{1,253}$)([a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$') { return @{ kind = 'domain'; value = $s } }
+    throw "Not an IP address, CIDR, range or host name: '$t'"
+}
+function Get-HostsLines { if (Test-Path $HostsFile) { return @([IO.File]::ReadAllLines($HostsFile)) }; return @() }
+function Set-HostsLines([string[]]$lines) {
+    [IO.File]::WriteAllText($HostsFile, (($lines -join "`r`n") + "`r`n"), [Text.Encoding]::ASCII)
+    try { Clear-DnsClientCache } catch {}
+}
+function Get-BlockedDomains {
+    return @(Get-HostsLines | Where-Object { $_ -like "*$HostsTag" } | ForEach-Object { ($_ -split '\s+')[1] } | Select-Object -Unique)
+}
+function Get-BlockRules { return @(Get-NetFirewallRule -Group $NetGroup -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'sbx-block:*' }) }
+function Get-BlockedList {
+    $rules = Get-BlockRules
+    $byName = @{}; foreach ($r in $rules) { $byName[$r.Name] = @(($r | Get-NetFirewallAddressFilter).RemoteAddress) }
+    return [ordered]@{
+        domains = @(Get-BlockedDomains | ForEach-Object { $ips = $byName["sbx-block:$_"]; if ($ips) { [ordered]@{ name = $_; resolvedIps = $ips } } else { [ordered]@{ name = $_ } } })
+        addresses = @($rules | Where-Object { (Get-BlockedDomains) -notcontains ($_.Name -replace '^sbx-block:', '') } | ForEach-Object { $_.Name -replace '^sbx-block:', '' })
+    }
+}
+function Add-Block([string]$t, [bool]$resolve) {
+    $x = ConvertTo-BlockTarget $t
+    $name = "sbx-block:$($x.value)"
+    if ($x.kind -eq 'address') {
+        Remove-NetFirewallRule -Name $name -ErrorAction SilentlyContinue
+        New-NetFirewallRule -Name $name -DisplayName $name -Group $NetGroup -Direction Outbound -Action Block -RemoteAddress $x.value | Out-Null
+        return [ordered]@{ target = $x.value; kind = 'address' }
+    }
+    $out = [ordered]@{ target = $x.value; kind = 'domain' }
+    if ($resolve) {
+        # resolve before the hosts entry exists, then block those IPs too (catches apps that bypass hosts)
+        $ips = @(Resolve-DnsName $x.value -DnsOnly -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress } | ForEach-Object { $_.IPAddress } | Select-Object -Unique)
+        if ($ips.Count) {
+            Remove-NetFirewallRule -Name $name -ErrorAction SilentlyContinue
+            New-NetFirewallRule -Name $name -DisplayName $name -Group $NetGroup -Direction Outbound -Action Block -RemoteAddress $ips | Out-Null
+        }
+        $out.resolvedIps = $ips
+    }
+    $lines = @(Get-HostsLines | Where-Object { -not ($_ -like "*$HostsTag" -and ($_ -split '\s+')[1] -eq $x.value) })
+    Set-HostsLines ($lines + "0.0.0.0 $($x.value) $HostsTag" + ":: $($x.value) $HostsTag")
+    return $out
+}
+function Remove-Block([string]$t) {
+    if ($t -in 'all', '*') {
+        $n = @(Get-BlockRules).Count + @(Get-BlockedDomains).Count
+        Get-BlockRules | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+        Set-HostsLines @(Get-HostsLines | Where-Object { $_ -notlike "*$HostsTag" })
+        return [ordered]@{ target = 'all'; removed = $n }
+    }
+    $x = ConvertTo-BlockTarget $t
+    $hadRule = [bool](Get-NetFirewallRule -Name "sbx-block:$($x.value)" -ErrorAction SilentlyContinue)
+    Remove-NetFirewallRule -Name "sbx-block:$($x.value)" -ErrorAction SilentlyContinue
+    $hadHosts = (Get-BlockedDomains) -contains $x.value
+    if ($hadHosts) { Set-HostsLines @(Get-HostsLines | Where-Object { -not ($_ -like "*$HostsTag" -and ($_ -split '\s+')[1] -eq $x.value) }) }
+    return [ordered]@{ target = $x.value; removed = ($hadRule -or $hadHosts) }
+}
+function Test-InternetRule { return [bool](Get-NetFirewallRule -Name $InternetRule -ErrorAction SilentlyContinue) }
+function Set-InternetRule([bool]$on) {
+    $has = Test-InternetRule
+    if ($on -and -not $has) { New-NetFirewallRule -Name $InternetRule -DisplayName $InternetRule -Group $NetGroup -Direction Outbound -Action Block -RemoteAddress $PublicRanges | Out-Null; return $true }
+    if (-not $on -and $has) { Remove-NetFirewallRule -Name $InternetRule; return $true }
+    return $false
+}
+
 function Invoke-Network($p) {
-    $want = ([string](P $p 'state' 'status')).ToLowerInvariant()
-    if ($want -in 'enable', 'enabled', 'up', 'true', '1', 'unblock') { $want = 'on' }
-    if ($want -in 'disable', 'disabled', 'down', 'false', '0', 'block') { $want = 'off' }
-    if ($want -notin 'on', 'off', 'status') { throw "Unknown network state '$want' (on|off|status)" }
+    $want = ([string](P $p 'state' 'status')).ToLowerInvariant() -replace '_', '-'
+    if ($want -in 'enable', 'enabled', 'up', 'true', '1') { $want = 'on' }
+    if ($want -in 'disable', 'disabled', 'down', 'false', '0') { $want = 'off' }
+    if ($want -in 'local', 'nointernet', 'no-internet', 'internetoff', 'lan') { $want = 'internet-off' }
+    if ($want -notin 'on', 'off', 'internet-off', 'status') { throw "Unknown network state '$want' (on|off|internet-off|status)" }
+    $blockList = Get-TargetList (P $p 'block'); $unblockList = Get-TargetList (P $p 'unblock')
     $adapters = Get-NetAdapters
     $sw = [Diagnostics.Stopwatch]::StartNew(); $changed = $false; $ready = $null
-    if ($want -ne 'status') {
-        if (-not $script:IsElevated) { throw 'Turning the network on/off needs an elevated agent (the default sandbox agent is elevated; it is not after uac prompt|desktop|allow + reboot).' }
-        if ($adapters.Count -eq 0) {
+    if ($want -ne 'status' -or $blockList.Count -or $unblockList.Count) {
+        if (-not $script:IsElevated) { throw 'Changing the network needs an elevated agent (the default sandbox agent is elevated; it is not after uac prompt|desktop|allow + reboot).' }
+        if ($adapters.Count -eq 0 -and $want -ne 'status') {
             if ($want -eq 'off') { $want = 'status' }  # nothing to block: already offline
             else { throw 'This sandbox has no network adapter (it was started with -noNetwork). Networking cannot be added at runtime: stop it and start again without -noNetwork.' }
         }
@@ -1031,18 +1123,25 @@ function Invoke-Network($p) {
     if ($want -eq 'off') {
         $todo = @($adapters | Where-Object { "$($_.Status)" -ne 'Disabled' })
         if ($todo.Count) { $todo | Disable-NetAdapter -Confirm:$false; $changed = $true; Log "network: disabled $(@($todo | ForEach-Object Name) -join ', ')" }
-    } elseif ($want -eq 'on') {
+    } elseif ($want -in 'on', 'internet-off') {
+        if (Set-InternetRule ($want -eq 'internet-off')) { $changed = $true; Log "network: internet rule -> $want" }
         $todo = @($adapters | Where-Object { "$($_.Status)" -eq 'Disabled' })
         if ($todo.Count) { $todo | Enable-NetAdapter -Confirm:$false; $changed = $true; Log "network: enabled $(@($todo | ForEach-Object Name) -join ', ')" }
         # wait for DHCP to hand back an address
         $limit = [double](P $p 'timeout' 30); $ready = $false
         while ($sw.Elapsed.TotalSeconds -lt $limit) { if ((Get-GuestIpv4).Count) { $ready = $true; break }; Start-Sleep -Milliseconds 300 }
     }
+    $removed = @($unblockList | ForEach-Object { Remove-Block $_ })
+    $added = @($blockList | ForEach-Object { Add-Block $_ (B (P $p 'resolve' $false)) })
+    if ($added.Count -or $removed.Count) { $changed = $true; Log "network: block +[$(@($added | ForEach-Object { $_.target }) -join ',')] -[$(@($removed | ForEach-Object { $_.target }) -join ',')]" }
     $adapters = Get-NetAdapters
-    $state = if ($adapters.Count -eq 0) { 'none' } elseif (@($adapters | Where-Object { "$($_.Status)" -ne 'Disabled' }).Count) { 'on' } else { 'off' }
+    $state = if ($adapters.Count -eq 0) { 'none' } elseif (-not @($adapters | Where-Object { "$($_.Status)" -ne 'Disabled' }).Count) { 'off' } elseif (Test-InternetRule) { 'internet-off' } else { 'on' }
     $res = [ordered]@{ state = $state; changed = $changed
         adapters = @($adapters | ForEach-Object { [ordered]@{ name = $_.Name; description = $_.InterfaceDescription; status = "$($_.Status)" } })
-        ipv4 = @(Get-GuestIpv4) }
+        ipv4 = @(Get-GuestIpv4)
+        blocked = (Get-BlockedList) }
+    if ($added.Count) { $res.added = $added }
+    if ($removed.Count) { $res.removed = $removed }
     if ($null -ne $ready) { $res.ready = $ready }
     if (B (P $p 'check' $true)) {
         $probe = [string](P $p 'probe' '1.1.1.1:443')

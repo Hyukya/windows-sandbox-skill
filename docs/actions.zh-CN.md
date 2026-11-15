@@ -105,7 +105,7 @@
 ### 网络
 | 操作 | 参数 | 说明 |
 |---|---|---|
-| `network` | `state on\|off\|status`（默认 `status`）、`timeout 30`、`check true`、`probe 1.1.1.1:443` | 运行时禁用/启用来宾的网络适配器（无需重启）。`off` 会切断所有 IP 通信，包括主机↔沙盒。桥接是映射文件夹，因此网络关闭时代理、映射文件夹、push/pull 和剪贴板共享仍可工作。`on` 最多等待 `timeout` 秒以获取 IPv4 地址。返回 `state`（`on`/`off`/`none`）、`changed`、`adapters[{name,description,status}]`、`ipv4`、`ready`（`on` 之后）、`internet`（对 `probe` 的真实 TCP 连接检测，可用 `-check false` 跳过）。更改状态需要提权的代理。使用 `-noNetwork` 启动的沙盒没有适配器（`none`），`on` 会失败 |
+| `network` | `state on\|off\|internet-off\|status`（默认 `status`）、`block "a,b"`、`unblock "a,b"\|all`、`resolve`、`timeout 30`、`check true`、`probe 1.1.1.1:443` | 运行时控制来宾的网络（无需重启）。`off` 禁用适配器，切断所有 IP 通信，包括主机↔沙盒。`internet-off` 用防火墙规则阻断所有公网地址，主机、本地网络和 DNS 仍可用。`on` 撤销以上两者，并最多等待 `timeout` 秒以获取 IPv4 地址。`block` 接受 IP、CIDR、范围、主机名或 URL：地址会成为出站防火墙阻断规则（已建立的连接也会被切断）；主机名以 `0.0.0.0` 写入 hosts 文件（仅限该确切名称，不支持通配符，已建立的连接保留）。加上 `resolve` 时，还会用防火墙阻断该名称当前解析到的 IP。阻断会一直保留到 `unblock`（`on` 不会清除）。桥接是映射文件夹，因此在任何状态下代理、映射文件夹、push/pull 和剪贴板共享都可工作。返回 `state`（`on`/`off`/`internet-off`/`none`）、`changed`、`adapters[]`、`ipv4`、`blocked{domains[{name,resolvedIps}],addresses[]}`、`added`、`removed`、`ready`、`internet`（对 `probe` 的真实 TCP 连接检测，可用 `-check false` 跳过）。更改需要提权的代理。使用 `-noNetwork` 启动的沙盒没有适配器（`none`），`on` 会失败 |
 
 ### 代理生命周期
 | 操作 | 说明 |

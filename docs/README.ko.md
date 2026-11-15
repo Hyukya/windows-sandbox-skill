@@ -22,7 +22,7 @@ host: sbx.ps1 ──JSON──▶ %USERPROFILE%\WinSandboxBridge ═(mapped fold
 | UI Automation | `ui_tree` `ui_find` `ui_invoke` `ui_set_value` |
 | 보안 데스크톱 | `uac`(프롬프트 모드), `secure-shot` `secure-click` `secure-type` `secure-keys` `secure-sas` — UAC 창·잠금 화면·Ctrl+Alt+Del을 캡처하고 클릭 |
 | 파일·클립보드 | `push` `pull` `ls` `read_text` `write_text` `copy` `delete` `clipboard_get` `clipboard_set` |
-| 네트워크 | `network -state off\|on` — 재시작 없이 샌드박스 네트워크를 차단하거나 차단 해제(꺼져 있어도 에이전트는 계속 동작) |
+| 네트워크 | `network` — 재시작 없이 실행 중에 전체 차단(`-state off`), 인터넷만 차단(`-state internet-off`, 호스트는 접속 가능), 특정 주소만 차단(`-block "example.com,203.0.113.7"`). 어떤 상태에서도 에이전트는 계속 동작 |
 
 전체 파라미터는 [액션 레퍼런스](actions.ko.md)를 참고하세요.
 

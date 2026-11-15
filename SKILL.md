@@ -110,22 +110,30 @@ $SBX ps -name 'set*' ; $SBX kill -name setup
 
 The full list of actions and parameters is in `references/actions.md`. Read it when using an action for the first time or when unsure about a parameter.
 
-## Network on/off (`network`)
+## Network control (`network`)
 
-Block or unblock the sandbox's network at runtime, without restarting it. For example, install with the network on, then cut it to see how an app behaves offline, or cut it before running something untrusted.
+Block or unblock the sandbox's network at runtime, without restarting it: everything, the internet only, or just chosen addresses. For example, install with the network on and then cut it to see how an app behaves offline, or keep browsing while one server (an update or licence host) is unreachable.
 
 ```bash
-$SBX network -state off      # disable the guest's network adapter -> result.internet false
-$SBX network -state on       # enable it again and wait for DHCP (-timeout 30) -> ready, ipv4, internet
-$SBX network                 # status only: state on|off|none, adapters, ipv4, internet
+$SBX network -state off            # everything off: disables the guest's network adapter
+$SBX network -state internet-off   # internet off, host and local network still reachable
+$SBX network -state on             # everything back on (waits for DHCP, -timeout 30)
+$SBX network -block 'example.com,203.0.113.7,198.51.100.0/24'   # block only these; the rest keeps working
+$SBX network -block 'https://update.example.com/x' -resolve     # also block the IPs the name resolves to
+$SBX network -unblock example.com  # remove one entry;  -unblock all  removes every entry
+$SBX network                       # status: state on|off|internet-off|none, blocked, adapters, ipv4, internet
 ```
 
-- `off` cuts **all** IP traffic, including to and from the host: host→sandbox TCP and sandbox→host DNS both stop. There is no "internet only" mode.
-- The agent bridge is a mapped folder, not the network, so every action (exec, screenshot, push/pull, …) keeps working while the network is off. Mapped folders, the sandbox window and clipboard sharing with the host keep working too, and so does loopback (`127.0.0.1`).
-- `internet` is a real TCP probe (default `1.1.1.1:443`; change it with `-probe host:port`, skip it with `-check false`).
-- It needs an elevated agent (the default). `-state off` is idempotent.
+- **`off`** cuts all IP traffic, including to and from the host (host→sandbox TCP and sandbox→host DNS both stop).
+- **`internet-off`** blocks every public address with a firewall rule. Private ranges stay reachable, so the host (and the host's LAN) still works in both directions, and names still resolve — apps see "cannot connect", not "name not found".
+- **`-block`** takes IPs, CIDRs, ranges (`a-b`), host names or URLs (reduced to the host name), comma-separated. It combines with `-state` in one call, and blocks stay until `-unblock` (`-state on` does not clear them).
+  - IPs/CIDRs/ranges become outbound firewall block rules; connections that are already open are cut.
+  - Host names go into the hosts file (`0.0.0.0`), so the name fails to resolve; this also works in Edge. Only the exact name is blocked — list `example.com` and `www.example.com` separately; wildcards are rejected. Connections that are already open survive, and an app with its own DNS (DoH) or a hard-coded IP gets past it.
+  - `-resolve` additionally firewalls the IPs the name resolves to right now. That closes those gaps and cuts open connections, but on shared CDN IPs it can also block other sites, and it misses IPs the name moves to later.
+- The agent bridge is a mapped folder, not the network, so every action (exec, screenshot, push/pull, …) keeps working in every state. Mapped folders, the sandbox window, clipboard sharing and loopback (`127.0.0.1`) keep working too.
+- `internet` is a real TCP probe (default `1.1.1.1:443`; change it with `-probe host:port`, skip it with `-check false`). It reads `false` if you blocked the probe address itself.
+- Changes need an elevated agent (the default) and are idempotent. Everything is undone when the sandbox closes.
 - A sandbox started with `start -noNetwork` has no adapter at all (`state: none`), and `on` fails. Networking cannot be added at runtime, so `stop` and `start` again without `-noNetwork`. To start with no network and turn it on later, use a normal `start` followed by `network -state off`.
-
 ## When a click has no effect
 
 Input can be refused or **silently dropped** inside the guest. Do not write your own SendInput / `PostMessage` / `BM_CLICK` scripts through `exec`: the skill already has each of those paths, picks between them, and reports which one worked.
